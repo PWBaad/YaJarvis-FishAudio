@@ -3,8 +3,9 @@ local API = "https://api.fish.audio"
 local MAX_KEYS = 5
 local COOLDOWN_MS = 60 * 60 * 1000 -- нерабочий ключ на час уходит в конец очереди
 local BUDGET_MS = 27000            -- ядро даёт на озвучку 30 секунд
-local LONG_TEXT = 900              -- длиннее: 16 кГц, чтобы ответ влез в лимит 4 МБ
+local LONG_TEXT = 900              -- длиннее: 16 кГц в буферном режиме, чтобы ответ влез в лимит 4 МБ
 local MAX_TEXT = 1600
+local MAX_STREAM_TEXT = 4000
 local PREWARM_TTL_MS = 20000       -- пул соединений ядра держит keep-alive 30 с
 local CACHE_MAX_CHARS = 80         -- кешируем только короткие частые ответы («Включил», «Готово»…)
 local CACHE_MAX_ITEM_BYTES = 160 * 1024
@@ -25,6 +26,7 @@ local COOL = { [401] = true, [402] = true, [403] = true }
 
 local cooling = {} -- "модель ключ" -> { till, status }
 local current = nil -- последний сработавший ключ
+local last_stream = nil -- { model, key, n } последнего потокового запроса (для fallback_on_error)
 local last_net = 0 -- время последнего успешного контакта с api.fish.audio (для прогрева keep-alive)
 local cache = {}   -- ключ -> { audio, rate, seq }
 local cache_bytes = 0
@@ -318,11 +320,12 @@ local function clean_text(raw)
 end
 
 -- Обрезает слишком длинный ответ по концу предложения и выбирает частоту.
-local function fit(text)
+local function fit(text, streaming)
   text = clean_text(text)
+  local max_len = streaming and MAX_STREAM_TEXT or MAX_TEXT
   local length = utf8.len(text) or #text
-  if length > MAX_TEXT then
-    local cut = text:sub(1, (utf8.offset(text, MAX_TEXT + 1) or #text + 1) - 1)
+  if length > max_len then
+    local cut = text:sub(1, (utf8.offset(text, max_len + 1) or #text + 1) - 1)
     text = cut:match("^(.*[%.!%?])") or cut
     length = utf8.len(text) or #text
     jarvis.log("Fish Audio: ответ слишком длинный, озвучена только начальная часть")
@@ -331,6 +334,8 @@ local function fit(text)
   local rate
   if pref == nil or pref == "" or pref == "16000" or pref == 16000 then
     rate = 16000
+  elseif streaming then
+    rate = 24000
   else
     rate = (length > LONG_TEXT) and 16000 or 24000
   end
@@ -378,8 +383,9 @@ local function speak(req)
   local list = keys()
   if #list == 0 then fail("добавьте API-ключ в настройках плагина") end
 
+  local wants_stream = req.stream == true
   local rate, length
-  text, rate, length = fit(text)
+  text, rate, length = fit(text, wants_stream)
 
   local voice = voice_id(req.voice)
   if not voice then
@@ -408,8 +414,64 @@ local function speak(req)
   local use_cache = jarvis.settings.cache_short ~= false and length <= CACHE_MAX_CHARS
   local cache_suffix = "\0" .. (voice or "") .. "\0" .. tostring(rate) .. "\0" .. latency .. "\0" .. (lang or "") .. "\0" .. text
 
+  -- Потоковый путь (если ядро передало stream = true): отдаём дескриптор HTTP-запроса ядру,
+  -- чтобы оно лило PCM-чанки напрямую в плеер без base64 и ожидания конца генерации.
+  if wants_stream then
+    last_stream = nil
+    for index, name in ipairs(models) do
+      local order = queue(list, name, index < #models)
+      if use_cache and #order > 0 then
+        local hit = cache_get(name .. cache_suffix)
+        if hit then
+          return { audio = hit.audio, rate = hit.rate }
+        end
+      end
+      if #order > 0 then
+        local item = order[1]
+        last_stream = { model = name, key = item.key, n = item.n }
+        jarvis.status("Ключ " .. item.n .. ", " .. name .. " (" .. math.floor(rate / 1000) .. " кГц, поток)")
+        return {
+          stream = {
+            url = API .. "/v1/tts",
+            method = "POST",
+            headers = {
+              Authorization = "Bearer " .. item.key,
+              ["Content-Type"] = "application/json",
+              model = name,
+            },
+            body = body,
+            rate = rate,
+            format = "pcm",
+            timeout_ms = 25000,
+          },
+          fallback_on_error = true,
+        }
+      end
+    end
+  end
+
   local deadline = jarvis.now() + BUDGET_MS
   local problems = {}
+  local stream_err = (type(req.stream_error_status) == "number") and req.stream_error_status or nil
+  local failed_stream = nil
+  if stream_err and last_stream then
+    failed_stream = last_stream
+    last_stream = nil
+    if not NEXT_KEY[stream_err] then
+      fail("сервис временно недоступен (HTTP " .. tostring(stream_err) .. ")")
+    end
+    if COOL[stream_err] then
+      cooling[failed_stream.model .. " " .. failed_stream.key] = {
+        till = jarvis.now() + COOLDOWN_MS,
+        status = stream_err,
+      }
+    end
+    local problem = "ключ " .. failed_stream.n .. ": " .. REASON[stream_err]
+    problems[#problems + 1] = problem
+    jarvis.log("Fish Audio, " .. failed_stream.model .. ", " .. problem)
+  else
+    last_stream = nil
+  end
   for index, name in ipairs(models) do
     local order, no_money = queue(list, name, index < #models)
     if use_cache and #order > 0 then
@@ -419,38 +481,42 @@ local function speak(req)
       end
     end
     for _, item in ipairs(order) do
-      local left = deadline - jarvis.now()
-      if left < 2000 then fail("сервис отвечает слишком долго") end
-      local sent, res = pcall(jarvis.fetch, API .. "/v1/tts", {
-        method = "POST",
-        headers = { Authorization = "Bearer " .. item.key, ["Content-Type"] = "application/json", model = name },
-        body = body,
-        timeout_ms = math.min(25000, math.floor(left)),
-        response_encoding = "base64",
-      })
-      if not sent then
-        jarvis.log("Fish Audio: " .. tostring(res))
-        fail("нет связи с api.fish.audio или ответ слишком большой. Проверьте интернет и VPN")
+      if failed_stream and name == failed_stream.model and item.key == failed_stream.key then
+        if stream_err == 402 then no_money = true end
+      else
+        local left = deadline - jarvis.now()
+        if left < 2000 then fail("сервис отвечает слишком долго") end
+        local sent, res = pcall(jarvis.fetch, API .. "/v1/tts", {
+          method = "POST",
+          headers = { Authorization = "Bearer " .. item.key, ["Content-Type"] = "application/json", model = name },
+          body = body,
+          timeout_ms = math.min(25000, math.floor(left)),
+          response_encoding = "base64",
+        })
+        if not sent then
+          jarvis.log("Fish Audio: " .. tostring(res))
+          fail("нет связи с api.fish.audio или ответ слишком большой. Проверьте интернет и VPN")
+        end
+        last_net = jarvis.now()
+        if res.status == 200 then
+          if not res.body_base64 or res.body_base64 == "" then fail("сервис вернул пустой звук") end
+          current = item.key
+          cooling[name .. " " .. item.key] = nil
+          if use_cache then cache_put(name .. cache_suffix, res.body_base64, rate) end
+          jarvis.status("Ключ " .. item.n .. ", " .. name .. " (" .. math.floor(rate / 1000) .. " кГц)")
+          return { audio = res.body_base64, rate = rate }
+        end
+        if not NEXT_KEY[res.status] then
+          fail("сервис временно недоступен (HTTP " .. tostring(res.status) .. ")")
+        end
+        if res.status == 402 then no_money = true end
+        if COOL[res.status] then
+          cooling[name .. " " .. item.key] = { till = jarvis.now() + COOLDOWN_MS, status = res.status }
+        end
+        local problem = "ключ " .. item.n .. ": " .. REASON[res.status]
+        problems[#problems + 1] = problem
+        jarvis.log("Fish Audio, " .. name .. ", " .. problem)
       end
-      last_net = jarvis.now()
-      if res.status == 200 then
-        if not res.body_base64 or res.body_base64 == "" then fail("сервис вернул пустой звук") end
-        current = item.key
-        cooling[name .. " " .. item.key] = nil
-        if use_cache then cache_put(name .. cache_suffix, res.body_base64, rate) end
-        jarvis.status("Ключ " .. item.n .. ", " .. name .. " (" .. math.floor(rate / 1000) .. " кГц)")
-        return { audio = res.body_base64, rate = rate }
-      end
-      if not NEXT_KEY[res.status] then
-        fail("сервис временно недоступен (HTTP " .. tostring(res.status) .. ")")
-      end
-      if res.status == 402 then no_money = true end
-      if COOL[res.status] then
-        cooling[name .. " " .. item.key] = { till = jarvis.now() + COOLDOWN_MS, status = res.status }
-      end
-      local problem = "ключ " .. item.n .. ": " .. REASON[res.status]
-      problems[#problems + 1] = problem
-      jarvis.log("Fish Audio, " .. name .. ", " .. problem)
     end
     if not no_money then break end -- бесплатная модель нужна только при пустом балансе
   end
@@ -462,7 +528,7 @@ end
 local function check_keys()
   local list = keys()
   if #list == 0 then return "Ни одного ключа нет." end
-  cooling, current = {}, nil
+  cooling, current, last_stream = {}, nil, nil
   local lines, teams = {}, {}
   local deadline = jarvis.now() + 17000
   for _, item in ipairs(list) do
@@ -504,7 +570,7 @@ local function check_keys()
 end
 
 local function ready()
-  cooling, current = {}, nil
+  cooling, current, last_stream = {}, nil, nil
   clear_cache()
   catalog_cache = nil
   local count = #keys()
