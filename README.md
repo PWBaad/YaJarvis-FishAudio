@@ -1,8 +1,10 @@
 # Fish Audio — голос для YaJarvis
 
 Озвучивает ответы голосами fish.audio вместо ElevenLabs. Работает только в режиме «Свой пайплайн» (распознавание → модель → озвучка). На «живые» режимы (Gemini Live, ElevenLabs Agents и т. п.) не влияет.
-Автор YaJarvis - NewFPV. Автор плагина - Claude. Идея и координация Claude - PWBaad.
+Автор YaJarvis - NewFPV. Автор плагина - Claude. Идея и координация Claude - PWBaad. Стриминг и оптимизация - Moby812.
 Неофициальный плагин, не связан с fish.audio и командой YaJarvis.
+
+> Внимание! Стриминг не будет работать, пока не примут [PR в ядро](https://github.com/newfpv/YaJarvis/pull/348) YaJarvis. Этот процесс от меня не зависит.
 
 ## Установка
 1. Панель колонки → Каталог → «Плагин из файла» → `jarvis-plugin.zip`.
