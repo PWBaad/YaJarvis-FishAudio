@@ -173,15 +173,39 @@ end
 local function fetch_model_page(sort_by, lang, timeout_ms)
   local url = API .. "/model?page_size=" .. tostring(CATALOG_PAGE_SIZE) .. "&sort_by=" .. sort_by
   if lang then url = url .. "&language=" .. jarvis.urlencode(lang) end
-  local sent, res = pcall(jarvis.fetch, url, { timeout_ms = timeout_ms })
-  if not sent then return nil, "нет связи с api.fish.audio" end
-  last_net = jarvis.now()
-  if not res.ok then return nil, "HTTP " .. tostring(res.status) end
-  local ok, data = pcall(jarvis.json.decode, res.body)
-  if not ok or type(data) ~= "table" or type(data.items) ~= "table" then
-    return nil, "некорректный ответ каталога"
+  local attempts = {}
+  for _, item in ipairs(keys()) do
+    if item.key == current then
+      table.insert(attempts, 1, item.key)
+    else
+      attempts[#attempts + 1] = item.key
+    end
   end
-  return data.items, nil
+  if #attempts == 0 then attempts[1] = false end
+
+  local deadline = jarvis.now() + timeout_ms
+  local last_err = nil
+  for _, key in ipairs(attempts) do
+    local left = deadline - jarvis.now()
+    if left < 1000 then break end
+    local headers = key and { Authorization = "Bearer " .. key } or nil
+    local sent, res = pcall(jarvis.fetch, url, { headers = headers, timeout_ms = math.floor(left) })
+    if not sent then return nil, "нет связи с api.fish.audio" end
+    last_net = jarvis.now()
+    if res.ok then
+      local ok, data = pcall(jarvis.json.decode, res.body)
+      if not ok or type(data) ~= "table" or type(data.items) ~= "table" then
+        return nil, "некорректный ответ каталога"
+      end
+      if key and last_err then current = key end
+      return data.items, nil
+    end
+    last_err = "HTTP " .. tostring(res.status)
+    if res.status ~= 401 and res.status ~= 403 then
+      return nil, last_err
+    end
+  end
+  return nil, last_err or "превышено время ожидания"
 end
 
 -- Загружает рекомендуемые (score) и популярные (task_count) голоса без дублей по ID и названию.
